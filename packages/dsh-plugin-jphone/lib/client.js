@@ -17,6 +17,251 @@ window.__ModuleLoader__.load({
     const { useState, useEffect, useRef, useCallback } = React
     const h = React.createElement
 
+    // >>> generated-from lib/wait-watch.mjs（由 scripts/sync-wait-watch.mjs 生成，勿手改）
+    /**
+     * 「等待界面」检测：把 DSH 客户端会话状态折算成桌面通知 + 桌宠动作。
+     *
+     * 数据源是 `dsh-client-ui-session` 暴露的 `SessionStatus` 快照
+     * （`useSessionStatus()`，root scope 的 standard props，`shell.overlay` 直接拿得到）：
+     *
+     *   SessionStatus = { running, pendingInteraction, completionUnread }
+     *
+     * `pendingInteraction` 正是 DSH 渲染审批卡片 / 提问卡片 / 计划审阅卡片的那份状态，
+     * 因此它比在 host 侧猜 `session/event` 事件名更靠近真相。本模块只做纯计算，
+     * 不碰 DOM、不碰网络，方便用 `node --test` 直接覆盖。
+     */
+
+    /** 同一会话两次通知之间的最小间隔（毫秒）。壳侧不会替我们节流。 */
+    const WAIT_NOTIFY_THROTTLE_MS = 30_000
+
+    /** 系统通知放得下的上限（壳侧文档建议 title ≤ 40、body ≤ 120）。 */
+    const MAX_TITLE = 40
+    const MAX_BODY = 120
+
+    /** ServerChan 的标题上限是 32 字。 */
+    const MAX_SC_TITLE = 32
+
+    /**
+     * 按显示宽度截断，不切碎代理对 / 组合字符。
+     * @param {unknown} value - 任意值，非字符串会被转成字符串
+     * @param {number} limit - 最大字符数
+     * @returns {string}
+     */
+    function clamp(value, limit) {
+      const text = String(value ?? '')
+      const chars = Array.from(text)
+      return chars.length <= limit ? text : chars.slice(0, Math.max(0, limit - 1)).join('') + '…'
+    }
+
+    /**
+     * 统一的 Map / 普通对象遍历。
+     * @param {unknown} collection - Map 或普通对象
+     * @param {(key: string, value: unknown) => void} visit
+     */
+    function forEachEntry(collection, visit) {
+      if (!collection || typeof collection !== 'object') return
+      if (typeof collection.forEach === 'function' && typeof collection.get === 'function') {
+        collection.forEach((value, key) => visit(String(key), value))
+        return
+      }
+      for (const [key, value] of Object.entries(collection)) visit(key, value)
+    }
+
+    /**
+     * 取会话的人类可读名字：优先 displayTitle，其次 title，最后用短 id 兜底。
+     * @param {unknown} sessions - SessionListState 形状，只用到 byId
+     * @param {string} sessionId
+     * @returns {string}
+     */
+    function sessionLabel(sessions, sessionId) {
+      const row = sessions?.byId?.[sessionId]
+      const name = row?.displayTitle || row?.title
+      if (name) return String(name)
+      // 会话 id 往往很长，取前 8 位足够辨认，也不占正文空间
+      return String(sessionId).slice(0, 8)
+    }
+
+    /**
+     * 从会话状态快照里挑出所有正卡在等待界面的会话。
+     *
+     * 只看 `pendingInteraction`：`running` 是"还在干活"，`completionUnread` 是"跑完了没人看"，
+     * 都不是"等你点一下才能继续"，不该驱动等待动作。
+     *
+     * @param {unknown} statuses - ReadonlyMap<SessionId, SessionStatus> 或同形状对象
+     * @param {unknown} sessions - SessionListState 形状（用于取会话名）
+     * @returns {Array<{sessionId: string, key: string, kind: string, title: string}>} 按 sessionId 稳定排序
+     */
+    function collectWaiting(statuses, sessions) {
+      /** @type {Array<{sessionId: string, key: string, kind: string, title: string}>} */
+      const waiting = []
+      forEachEntry(statuses, (id, status) => {
+        const interaction = status?.pendingInteraction
+        if (!interaction) return
+        const sessionId = String(interaction.sessionId ?? id)
+        waiting.push({
+          sessionId,
+          key: String(interaction.key ?? `${interaction.kind ?? 'wait'}:${sessionId}`),
+          kind: String(interaction.kind ?? 'approval'),
+          title: sessionLabel(sessions, sessionId),
+        })
+      })
+      waiting.sort((a, b) => (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0))
+      return waiting
+    }
+
+    /**
+     * 比较前后两次快照，只产出边沿事件，避免同一等待被反复播报。
+     *
+     * 以 `key` 判等（而非 sessionId）：同一会话里出现第二个请求是**新**的等待，
+     * 结算掉旧请求则是一次 `cleared`。
+     *
+     * @param {Array<{sessionId: string, key: string}>} previous - 上一轮 collectWaiting 结果
+     * @param {Array<{sessionId: string, key: string}>} next - 本轮 collectWaiting 结果
+     * @returns {{appeared: Array<any>, cleared: Array<any>}}
+     */
+    function diffWaiting(previous, next) {
+      const prevList = Array.isArray(previous) ? previous : []
+      const nextList = Array.isArray(next) ? next : []
+      const prevKeys = new Set(prevList.map((item) => item.key))
+      const nextKeys = new Set(nextList.map((item) => item.key))
+      return {
+        appeared: nextList.filter((item) => !prevKeys.has(item.key)),
+        cleared: prevList.filter((item) => !nextKeys.has(item.key)),
+      }
+    }
+
+    /**
+     * 用户此刻是否就在盯着这个会话。
+     *
+     * 两条都要满足：窗口有焦点（`document.hasFocus()`），且当前选中的就是它。
+     * 光有焦点不算——他可能在看另一个会话的侧边栏。
+     *
+     * @param {string} sessionId
+     * @param {{focused: boolean, activeSessionId: string|null|undefined}} context
+     * @returns {boolean}
+     */
+    function isViewingSession(sessionId, { focused, activeSessionId } = {}) {
+      if (!focused) return false
+      if (!activeSessionId) return false
+      return String(activeSessionId) === String(sessionId)
+    }
+
+    /**
+     * 该不该为这条等待发通知。
+     *
+     * 只看节流窗口，**不看**用户是否正盯着该会话。
+     *
+     * 壳侧文档建议"用户正在看那个会话时不用发"，但真机上这条规则的实际效果是：
+     * 你正开着窗口等审批时，通知永远不来——而那恰恰是最需要提醒的时刻。
+     * 桌宠在等你（视觉）和要不要发系统通知（打断）是两件事，交给用户自己关开关更合理。
+     *
+     * @param {{sessionId: string}} entry - 一条等待
+     * @param {{lastSentAt?: Record<string, number>, now?: number, viewing?: string|null}} context
+     *   `lastSentAt` 以 sessionId 为键记录上次发送时间；`viewing` 仅为兼容旧调用方保留，不再参与判断
+     * @returns {boolean}
+     */
+    function shouldNotify(entry, { lastSentAt = {}, now = Date.now() } = {}) {
+      const sessionId = String(entry?.sessionId ?? '')
+      if (!sessionId) return false
+      const previous = Number(lastSentAt?.[sessionId])
+      if (Number.isFinite(previous) && now - previous < WAIT_NOTIFY_THROTTLE_MS) return false
+      return true
+    }
+
+    /**
+     * 把 DSH 的 pendingInteraction.kind 翻成中文标签。
+     * 未知 kind 也要有兜底——DSH 以后加新类型时不能显示 undefined。
+     *
+     * @param {string|undefined} kind
+     * @returns {string}
+     */
+    function describeWaitingKind(kind) {
+      switch (String(kind || '')) {
+        case 'approval':
+          return '等待审批'
+        case 'question':
+          return '等你回答'
+        case 'plan-review':
+          return '计划待审'
+        default:
+          return '等你确认'
+      }
+    }
+
+    /** 短版动作词，用于拼通知标题（"有审批等你拍板"）。 */
+    function shortAction(kind) {
+      switch (String(kind || '')) {
+        case 'approval':
+          return '审批'
+        case 'question':
+          return '问题'
+        case 'plan-review':
+          return '计划'
+        default:
+          return '确认'
+      }
+    }
+
+    /**
+     * 拼一条可交给 `window.dshShell.notify()` 的载荷。
+     *
+     * 单会话：`id` 用 `jphone-wait-<sessionId>`，同一会话重复发是替换而不是堆叠。
+     * 多会话：合并成一条，`id` 固定 `jphone-wait-multi`，同样只占一个位置。
+     *
+     * @param {Array<{sessionId: string, kind: string, title: string}>} entries
+     * @param {{productName?: string}} [options]
+     * @returns {{title: string, body: string, id: string, sessionId?: string, sound: boolean}}
+     */
+    function buildDesktopNotification(entries, { productName = '小鲸同学' } = {}) {
+      const list = Array.isArray(entries) ? entries.filter(Boolean) : []
+      if (list.length === 0) {
+        return { title: productName, body: '', id: 'jphone-wait', sound: true }
+      }
+
+      if (list.length === 1) {
+        const only = list[0]
+        return {
+          id: `jphone-wait-${only.sessionId}`,
+          sessionId: only.sessionId,
+          title: clamp(`${productName}：有${shortAction(only.kind)}等你拍板`, MAX_TITLE),
+          body: clamp(`「${only.title}」${describeWaitingKind(only.kind)}，点一下切回去`, MAX_BODY),
+          sound: true,
+        }
+      }
+
+      const names = list.map((item) => `${item.title}（${shortAction(item.kind)}）`).join('、')
+      return {
+        id: 'jphone-wait-multi',
+        title: clamp(`${list.length} 个会话等你处理`, MAX_TITLE),
+        body: clamp(names, MAX_BODY),
+        sound: true,
+      }
+    }
+
+    /**
+     * 拼一条 ServerChan（手机 / 微信）推送载荷。
+     *
+     * @param {Array<{sessionId: string, kind: string, title: string}>} entries
+     * @returns {{title: string, desp: string}}
+     */
+    function buildServerChanPayload(entries) {
+      const list = Array.isArray(entries) ? entries.filter(Boolean) : []
+      if (list.length === 0) {
+        return { title: '小鲸同学：有确认待处理', desp: 'DSH 里有一个待确认请求。' }
+      }
+      const lines = list
+        .map((item) => `- **${item.title}**：${describeWaitingKind(item.kind)}`)
+        .join('\n')
+      const title = list.length === 1
+        ? `小鲸同学：${shortAction(list[0].kind)}待处理`
+        : `小鲸同学：${list.length} 个确认待处理`
+      return {
+        title: clamp(title, MAX_SC_TITLE),
+        desp: `小鲸同学在等你拍板：\n\n${lines}\n\n打开 DSH 就能继续。`,
+      }
+    }
+    // <<< generated-from lib/wait-watch.mjs
+
     const SPRITE_VER = 'm2v1'
     const SPRITES = {
       // 6 calm standing micro-idle strips (unified Seedream 5.5 2-head chibi, exact 192px height & baseline y=242)
@@ -60,6 +305,13 @@ window.__ModuleLoader__.load({
         url: `/jphone/assets/character/sprites/sprite_wave.png?v=${SPRITE_VER}`,
         frames: 4,
         durations: [240, 220, 340, 260],
+      },
+      // 「等你拍板」专用：复用招手的四帧，但放慢一半——日常挥手是打招呼，
+      // 慢速招手更像"一直举着手等你"，也不至于把注意力晃走。
+      wait: {
+        url: `/jphone/assets/character/sprites/sprite_wave.png?v=${SPRITE_VER}`,
+        frames: 4,
+        durations: [520, 460, 640, 500],
       },
       tea: {
         url: `/jphone/assets/character/sprites/sprite_tea.png?v=${SPRITE_VER}`,
@@ -150,6 +402,151 @@ window.__ModuleLoader__.load({
     ]
 
     const SIZE_PRESETS = { sm: 108, md: 136, lg: 168 }
+
+    // ---- 等待提醒：客户端可观测的辅助（纯逻辑在 lib/wait-watch.mjs 里） ----
+
+    /** 空数组用同一个引用，避免每次渲染都触发 waitingEntries 的依赖比较。 */
+    const EMPTY_WAITING = []
+
+    const WAIT_NOTIFY_PREF_KEY = 'jphone_wait_notify_v1'
+    const WAIT_SERVERCHAN_PREF_KEY = 'jphone_wait_serverchan_v1'
+
+    /**
+     * 读取一个本地开关；localStorage 不可用（隐私模式 / 沙箱）时按默认值走。
+     * @param {string} key
+     * @param {boolean} fallback
+     * @returns {boolean}
+     */
+    function loadPrefFlag(key, fallback) {
+      try {
+        const raw = localStorage.getItem(key)
+        if (raw === null) return fallback
+        return raw === '1'
+      } catch {
+        return fallback
+      }
+    }
+
+    /**
+     * @param {string} key
+     * @param {boolean} value
+     */
+    function savePrefFlag(key, value) {
+      try { localStorage.setItem(key, value ? '1' : '0') } catch {}
+    }
+
+    /**
+     * 发一条桌面通知：壳里走 `window.dshShell`，真浏览器退到 `Notification`。
+     *
+     * 壳里 `Notification.permission` 恒为 denied（WKWebView 不信网页自己的通知），
+     * 所以顺序不能反：先看 dshShell，再看浏览器 Notification。
+     * 永不 await、永不抛——通知失败不该影响桌宠。
+     *
+     * @param {{title: string, body: string, id: string, sessionId?: string, sound?: boolean}} payload
+     */
+    function sendDesktopNotification(payload) {
+      const shell = typeof window !== 'undefined' ? window.dshShell : null
+      if (shell && typeof shell.notify === 'function') {
+        try {
+          const pending = shell.notify(payload)
+          if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+        } catch {}
+        return
+      }
+      try {
+        if (typeof Notification !== 'function') return
+        if (Notification.permission !== 'granted') return
+        const note = new Notification(payload.title, { body: payload.body, tag: payload.id })
+        note.onclick = () => {
+          try { window.focus() } catch {}
+        }
+      } catch {}
+    }
+
+    /**
+     * 顺手用 ServerChan 推到手机/微信（受主机端配置与本地开关双重控制，默认关）。
+     * @param {Array<{sessionId: string, kind: string, title: string}>} entries
+     */
+    function pushWaitToPhone(entries) {
+      try {
+        const { title, desp } = buildServerChanPayload(entries)
+        void fetch('/jphone/api/notify/event', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ eventType: 'waiting', title, desp }),
+        }).catch(() => {})
+      } catch {}
+    }
+
+    /**
+     * 把等待状态折算成桌宠表情：宿主 mood 只有 idle/happy/thinking/sleepy 四挡，
+     * 等待用 `thinking`（手机端会显示「深海思考」），而不是新造一个枚举让手机端兜底成「在线待命」。
+     * @param {number} count
+     * @returns {string}
+     */
+    function waitMoodText(count) {
+      return count > 1
+        ? `${count} 个会话等你拍板哦～`
+        : '有个确认等你点一下哦～'
+    }
+
+    /**
+     * 静默的等待检测器。
+     *
+     * 为什么单独一个组件：`useSessionStatus` / `useSessions` 是 hook，
+     * 不能在条件分支里调用；包一层之后，宿主要是没提供这两个 hook，
+     * 就整个不渲染，桌宠其余逻辑完全不受影响。
+     *
+     * 自己渲染空输出：每次快照变化把「当前正在等你的会话」通过 `onChange` 交给父组件，
+     * 只在边沿（无 → 有）时触发一次通知。
+     *
+     * @param {object} props
+     * @param {(selector: (value: any) => any) => any} props.useSessionStatus
+     * @param {(selector: (value: any) => any) => any} props.useSessions
+     * @param {boolean} props.enabled - 本地开关；关掉时依然跟踪状态，只是不发通知
+     * @param {(entries: Array<any>) => void} props.onChange - 每次快照变化上报当前等待集合
+     * @param {(entries: Array<any>) => void} props.onNotify - 需要发通知时调用（已合并、已去重）
+     */
+    function WaitDetector({ useSessionStatus, useSessions, enabled, onChange, onNotify }) {
+      // 恒等选择器 = 整份快照；DSH 的 SnapshotSelectorHook 直接返回快照本身
+      const statuses = useSessionStatus((value) => value)
+      const sessions = useSessions((value) => value)
+      const entries = React.useMemo(
+        () => collectWaiting(statuses, sessions),
+        [statuses, sessions],
+      )
+      // 上一轮快照放 ref：第一次渲染不该把已经存在的等待当成"新出现"再播一遍
+      const previousRef = useRef(entries)
+      const lastSentAtRef = useRef({})
+      const onChangeRef = useRef(onChange)
+      const onNotifyRef = useRef(onNotify)
+      onChangeRef.current = onChange
+      onNotifyRef.current = onNotify
+
+      React.useEffect(() => {
+        onChangeRef.current?.(entries)
+
+        const { appeared } = diffWaiting(previousRef.current, entries)
+        previousRef.current = entries
+        if (appeared.length === 0 || !enabled) return
+
+        // 不再看 document.hasFocus() / 当前会话：那条"正在看就不发"的抑制规则
+        // 会让开着窗口等审批的人永远收不到通知（真机实测如此）。
+        const now = Date.now()
+        const targets = appeared.filter((entry) =>
+          shouldNotify(entry, { lastSentAt: lastSentAtRef.current, now }),
+        )
+        if (targets.length === 0) return
+
+        // 合并成一条通知：多会话时 id 固定，反复触发也是替换
+        const batch = entries.filter((entry) => targets.some((t) => t.key === entry.key))
+        for (const entry of targets) lastSentAtRef.current[entry.sessionId] = now
+        onNotifyRef.current?.(batch)
+      }, [entries, enabled, sessions])
+
+      return null
+    }
+
 
     function prefersMov() {
       const ua = navigator.userAgent || ''
@@ -312,6 +709,19 @@ window.__ModuleLoader__.load({
         .jphone-speech-bubble {
           animation: jphoneBubbleIn 180ms cubic-bezier(0.2, 0.9, 0.25, 1) forwards;
         }
+        @keyframes jphoneWaitPulse {
+          0%, 100% { box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14); }
+          50% { box-shadow: 0 8px 26px rgba(245, 158, 11, 0.42); }
+        }
+        .jphone-wait-bubble {
+          animation: jphoneBubbleIn 180ms cubic-bezier(0.2, 0.9, 0.25, 1) forwards,
+            jphoneWaitPulse 2.4s ease-in-out infinite;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .jphone-wait-bubble {
+            animation: none !important;
+          }
+        }
         .jphone-menu-item {
           display: flex;
           align-items: center;
@@ -373,6 +783,11 @@ window.__ModuleLoader__.load({
 
     function JPhoneOverlay(props) {
       const openSessionInDsh = props.openSessionInDsh
+      // root scope 的 standard props（由 dsh-client-ui-session / ui-layout 注入）。
+      // 用 typeof 守卫：这两个 hook 由宿主提供，缺任何一个都不该把整只桌宠打挂。
+      const useSessionStatus = props.useSessionStatus
+      const useSessions = props.useSessions
+      const canDetectWaiting = typeof useSessionStatus === 'function' && typeof useSessions === 'function'
       const [phoneOpen, setPhoneOpen] = useState(loadSavedPhoneOpen)
       useEffect(() => {
         try { localStorage.setItem('jphone_phone_open_v1', phoneOpen ? '1' : '0') } catch {}
@@ -545,14 +960,15 @@ window.__ModuleLoader__.load({
       const physicsRafRef = useRef(null)
       const walkRafRef = useRef(null)
       const dragSessionRef = useRef(null)
+      // 回调里读最新开关值，避免把 handleWaitNotify 绑到会经常变化的 state 上
+      const waitPhoneEnabledRef = useRef(false)
+      // pointer 回调闭包会捕获旧值，这两处同样走 ref
+      const waitingCountRef = useRef(0)
+      const focusWaitingSessionRef = useRef(null)
 
       posRef.current = pos
       moodRef.current = mood
       phoneOpenRef.current = phoneOpen
-
-      const activeAction = dragging
-        ? 'happy'
-        : (overrideAction || (musicPlaying && mood === 'idle' ? 'music' : (SPRITES[mood] ? mood : 'idle')))
 
       // Preload & decode all sprite sheets and retain references so GPU textures stay warm (ZERO flash!)
       const spriteCacheRef = useRef([])
@@ -593,6 +1009,60 @@ window.__ModuleLoader__.load({
           setOverrideAction((cur) => (cur === action ? null : cur))
         }, durationMs)
       }, [])
+
+      // 本地开关：桌面通知默认开，手机推送默认关（要先去手机端配好 ServerChan SendKey）
+      const [waitNotifyEnabled, setWaitNotifyEnabled] = useState(() => loadPrefFlag(WAIT_NOTIFY_PREF_KEY, true))
+      const [waitPhoneEnabled, setWaitPhoneEnabled] = useState(() => loadPrefFlag(WAIT_SERVERCHAN_PREF_KEY, false))
+      // 首帧就把 ref 对齐 state，否则打开了推送的用户要等下次切换才生效
+      waitPhoneEnabledRef.current = waitPhoneEnabled
+
+      const handleWaitNotify = useCallback((entries) => {
+        sendDesktopNotification(buildDesktopNotification(entries))
+        if (waitPhoneEnabledRef.current) pushWaitToPhone(entries)
+      }, [])
+
+      // 等待界面（审批 / 提问 / 计划审阅）：结构部分是静默子组件，
+      // 检测与边沿去重都在里面，这里只接收"当前有哪些会话在等你"用于渲染。
+      const [waitingEntries, setWaitingEntries] = useState(EMPTY_WAITING)
+      const waitingCount = waitingEntries.length
+      const primaryWait = waitingEntries.length > 0 ? waitingEntries[0] : null
+      const waitBubble = primaryWait
+        ? (waitingCount > 1
+            ? `${waitingCount} 个会话等你拍板哦～点我切过去`
+            : `「${primaryWait.title}」${describeWaitingKind(primaryWait.kind)}，点我切过去～`)
+        : ''
+
+      const waitDetector = canDetectWaiting
+        ? h(WaitDetector, {
+            useSessionStatus,
+            useSessions,
+            enabled: waitNotifyEnabled,
+            onChange: setWaitingEntries,
+            onNotify: handleWaitNotify,
+          })
+        : null
+
+      // 渲染优先级：拖拽 > 临时动作 > 等待态 > 听歌 > 宿主 mood。
+      // 等待态压过 mood 是有意的——别的会话在跑时宿主会推 working，
+      // 那不该把"举手等你"顶掉。
+      const activeAction = dragging
+        ? 'happy'
+        : (overrideAction
+          || (waitingCount > 0
+            ? 'wait'
+            : (musicPlaying && mood === 'idle' ? 'music' : (SPRITES[mood] ? mood : 'idle'))))
+
+      // 用户点了气泡/小人：优先切到「正在等的那个会话」，否则照旧打开手机壳
+      const focusWaitingSession = useCallback(() => {
+        if (!primaryWait) return false
+        const ok = openSessionInDsh(primaryWait.sessionId)
+        if (ok) showBubble(`跳到「${primaryWait.title}」啦～`, 2600)
+        return ok
+      }, [primaryWait, openSessionInDsh, showBubble])
+
+      // 给指针事件回调用的最新值
+      waitingCountRef.current = waitingCount
+      focusWaitingSessionRef.current = focusWaitingSession
 
       const triggerLandSquash = useCallback(() => {
         setLandedPulse(false)
@@ -740,7 +1210,8 @@ window.__ModuleLoader__.load({
           const delay = 7200 + Math.random() * 6800
           timer = setTimeout(() => {
             if (!alive) return
-            if (!phoneOpenRef.current && !draggingRef.current && moodRef.current === 'idle') {
+            // 等待界面期间不要散步/喝茶/打盹：那正是用户需要看到"我在这儿等你"的时候
+            if (!phoneOpenRef.current && !draggingRef.current && moodRef.current === 'idle' && waitingCountRef.current === 0) {
               if (musicPlayingRef.current) {
                 // Stay calmly in headphones music-vibing mode
                 if (Math.random() < 0.16) startStroll(92)
@@ -803,6 +1274,49 @@ window.__ModuleLoader__.load({
           })
         } catch {}
       }, [])
+
+      // 用户点了系统通知（或从菜单栏把窗口叫回来）→ 切到那个会话。
+      // 壳侧文档要求的最后一步：不 await、卸载时退订。
+      useEffect(() => {
+        const shell = typeof window !== 'undefined' ? window.dshShell : null
+        if (!shell || typeof shell.onActivate !== 'function') return undefined
+        let unsubscribe = null
+        try {
+          unsubscribe = shell.onActivate((payload) => {
+            const sessionId = payload && payload.sessionId
+            if (sessionId) openSessionInDsh(String(sessionId))
+          })
+        } catch {}
+        return () => {
+          try { if (typeof unsubscribe === 'function') unsubscribe() } catch {}
+        }
+      }, [openSessionInDsh])
+
+      // 等待态同步给宿主：手机端与宿主桌宠也能显示「等你拍板」。
+      // 只推四挡 mood 里已有的 thinking——新造枚举会让手机端兜底成「在线待命」。
+      const waitAnnouncedRef = useRef(0)
+      const moodBeforeWaitRef = useRef(null)
+      useEffect(() => {
+        const wasWaiting = waitAnnouncedRef.current > 0
+        const isWaiting = waitingCount > 0
+        waitAnnouncedRef.current = waitingCount
+
+        if (isWaiting && !wasWaiting) {
+          moodBeforeWaitRef.current = moodRef.current
+          void pushMoodToHost('thinking', waitMoodText(waitingCount))
+          return
+        }
+        if (isWaiting) {
+          // 等待数量变化时刷新文案，但不重复动画
+          void pushMoodToHost('thinking', waitMoodText(waitingCount))
+          return
+        }
+        if (!isWaiting && wasWaiting) {
+          const restore = moodBeforeWaitRef.current || 'idle'
+          moodBeforeWaitRef.current = null
+          void pushMoodToHost(restore, '搞定啦，继续～')
+        }
+      }, [waitingCount, pushMoodToHost])
 
       useEffect(() => {
         void fetchState()
@@ -936,6 +1450,11 @@ window.__ModuleLoader__.load({
             triggerLandSquash()
             return
           }
+          // 正卡在等待界面时，点小人才是用户想要的：直接切到那个会话
+          if (waitingCountRef.current > 0 && focusWaitingSessionRef.current?.()) {
+            triggerLandSquash()
+            return
+          }
           setPhoneOpen(true)
           return
         }
@@ -988,7 +1507,9 @@ window.__ModuleLoader__.load({
         e.preventDefault()
         e.stopPropagation()
         const mw = 192
-        const mh = 310
+        // 菜单实际高度随条目增长（等待提醒 / 推到手机两个开关在最后）。估值偏小会把
+        // 菜单顶部算得太靠下，底部直接顶出屏幕——用户就看不到最下面那两项了。
+        const mh = 400
         const p = posRef.current || { x: e.clientX - petSize / 2, y: e.clientY - petSize / 2 }
         // Place cleanly beside the pet (left side preferred) so Xiaojing's face is NEVER obscured
         const preferLeft = p.x - mw - 12
@@ -1128,6 +1649,8 @@ window.__ModuleLoader__.load({
             fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", sans-serif',
           },
         },
+        // 0. 静默的等待检测器（渲染空输出，只负责观测 DSH 的 pendingInteraction）
+        waitDetector,
         // 1. Expanded Authentic iPhone 16 Pro Titanium Bezel Shell (movable, scalable, shakeable, keep-alive iframe)
         h(
           'div',
@@ -1417,11 +1940,13 @@ window.__ModuleLoader__.load({
                 },
               },
               // Transient Apple-style frosted speech bubble above head (only when talking/working)
-              bubbleText
+              // 等待态的气泡常驻（等到确认被处理才消失），并且可以点——点一下直接切到那个会话
+              (bubbleText || waitBubble)
                 ? h(
                     'div',
                     {
-                      className: 'jphone-speech-bubble',
+                      className: `jphone-speech-bubble${waitingCount > 0 ? ' jphone-wait-bubble' : ''}`,
+                      onClick: waitingCount > 0 ? () => { void focusWaitingSession() } : undefined,
                       style: {
                         position: 'absolute',
                         bottom: 'calc(100% + 6px)',
@@ -1434,10 +1959,12 @@ window.__ModuleLoader__.load({
                         maxWidth: '210px',
                         padding: '8px 13px',
                         borderRadius: '14px',
-                        background: 'rgba(255, 255, 255, 0.92)',
+                        background: waitingCount > 0 ? 'rgba(255, 249, 235, 0.96)' : 'rgba(255, 255, 255, 0.92)',
                         backdropFilter: 'blur(18px)',
                         WebkitBackdropFilter: 'blur(18px)',
-                        border: '0.5px solid rgba(0, 0, 0, 0.08)',
+                        border: waitingCount > 0
+                          ? '0.5px solid rgba(245, 158, 11, 0.55)'
+                          : '0.5px solid rgba(0, 0, 0, 0.08)',
                         boxShadow: '0 8px 24px rgba(15, 23, 42, 0.14)',
                         color: '#1C1C1E',
                         fontSize: '12px',
@@ -1445,10 +1972,12 @@ window.__ModuleLoader__.load({
                         lineHeight: 1.38,
                         whiteSpace: 'normal',
                         textAlign: 'center',
-                        pointerEvents: 'none',
+                        // 等待气泡要能点，其余保持穿透，不挡宿主 UI
+                        pointerEvents: waitingCount > 0 ? 'auto' : 'none',
+                        cursor: waitingCount > 0 ? 'pointer' : 'default',
                       },
                     },
-                    bubbleText
+                    bubbleText || waitBubble
                   )
                 : null,
               // Animated Sprite (or Workshop transparent video) stage
@@ -1564,6 +2093,10 @@ window.__ModuleLoader__.load({
                   display: 'flex',
                   flexDirection: 'column',
                   gap: '2px',
+                  // 兜底：条目再多也不顶出屏幕，超出的部分可滚动
+                  maxHeight: 'calc(100vh - 24px)',
+                  overflowY: 'auto',
+                  overscrollBehavior: 'contain',
                 },
               },
               h(
@@ -1715,6 +2248,48 @@ window.__ModuleLoader__.load({
                   },
                 },
                 '回到右下角'
+              ),
+              h('div', { style: { height: '0.5px', background: 'rgba(60,60,67,0.12)', margin: '4px 6px' } }),
+              // 等待提醒开关：桌面通知（壳里走 dshShell，真浏览器走 Notification）
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'jphone-menu-item',
+                  title: '会话出现审批 / 提问 / 计划审阅时发 macOS 通知',
+                  onClick: () => {
+                    setMenuPos(null)
+                    setWaitNotifyEnabled((cur) => {
+                      const next = !cur
+                      savePrefFlag(WAIT_NOTIFY_PREF_KEY, next)
+                      showBubble(next ? '等待提醒已打开，有确认就通知你～' : '等待提醒已关闭', 2800)
+                      return next
+                    })
+                  },
+                },
+                h('span', null, '等待提醒'),
+                h('span', { style: { color: waitNotifyEnabled ? '#16A34A' : '#8E8E93', fontWeight: 700 } }, waitNotifyEnabled ? '开' : '关')
+              ),
+              // 手机推送开关：走 ServerChan，需要在手机端设置里配过 SendKey
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'jphone-menu-item',
+                  title: '同时把等待提醒推到手机 / 微信（需先在手机端配好 Server酱 SendKey）',
+                  onClick: () => {
+                    setMenuPos(null)
+                    setWaitPhoneEnabled((cur) => {
+                      const next = !cur
+                      savePrefFlag(WAIT_SERVERCHAN_PREF_KEY, next)
+                      waitPhoneEnabledRef.current = next
+                      showBubble(next ? '等待也会推到手机啦～' : '已停止推送到手机', 2800)
+                      return next
+                    })
+                  },
+                },
+                h('span', null, '推到手机'),
+                h('span', { style: { color: waitPhoneEnabled ? '#16A34A' : '#8E8E93', fontWeight: 700 } }, waitPhoneEnabled ? '开' : '关')
               )
             )
           : null,

@@ -6,11 +6,32 @@ import { join } from 'node:path'
 import { JPhoneStore } from '../lib/store.mjs'
 import { createSessionWatcher, describeToolCall } from '../lib/session-watch.mjs'
 
+/**
+ * 等到断言成立再返回。
+ *
+ * 不能用固定 sleep：`applyMood` 走的 `store.setMood` 是 `await this.save()`，
+ * 落盘耗时随机器负载浮动，固定 15ms 在满负载下会偶尔不够，
+ * 于是在广播到达之前就断言失败（本仓库早先的偶发红灯就是这个原因）。
+ * @param {() => boolean} predicate
+ * @param {string} message - 超时后的失败说明
+ * @param {number} timeoutMs
+ */
+async function waitFor(predicate, message, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  assert.fail(`等待超时：${message}`)
+}
+
 test('describeToolCall converts native DSH tool calls into playful safe captions', () => {
   assert.equal(describeToolCall('read_file', { path: '/src/app/index.ts' }), '翻翻 index.ts 看看嘛')
   assert.equal(describeToolCall('edit_file', { file_path: '/a/b/desktop_page.dart' }), '正在改 desktop_page.dart 啦')
   assert.equal(describeToolCall('bash', { command: 'npm test --watch' }), '跑一下 npm test 咯')
   assert.equal(describeToolCall('bash', { command: 'git push origin main' }), '准备推上去了，我来看着～')
+  // 提问是"停下来等你"，文案要和普通工具调用区分开
+  assert.equal(describeToolCall('ask_user_question', {}), '有个问题想听你的答案～')
 })
 
 test('createSessionWatcher folds DSH session/event stream into live working -> happy -> idle transitions', async () => {
@@ -21,27 +42,26 @@ test('createSessionWatcher folds DSH session/event stream into live working -> h
   const watcher = createSessionWatcher({ store, wsHub, celebrateMs: 60 })
 
   watcher.handleSessionEvent({ header: { id: 'sess-1' } }, { type: 'turn/start' })
-  await new Promise((r) => setTimeout(r, 15))
-  assert.equal(store.data.mood, 'working')
+  await waitFor(() => store.data.mood === 'working', 'turn/start 后 mood 应变为 working')
 
   watcher.handleSessionEvent(
     { header: { id: 'sess-1' } },
     { type: 'tool/call', data: { callId: 'c1', name: 'edit_file', arguments: { path: '/repo/client.js' } } },
   )
-  await new Promise((r) => setTimeout(r, 15))
+  await waitFor(() => store.data.moodText === '正在改 client.js 啦', 'tool/call 后应出现改文件的文案')
   assert.equal(store.data.mood, 'working')
-  assert.equal(store.data.moodText, '正在改 client.js 啦')
 
   watcher.handleSessionEvent(
     { header: { id: 'sess-1' } },
     { type: 'turn/end', data: { reason: { kind: 'completed' } } },
   )
-  await new Promise((r) => setTimeout(r, 15))
-  assert.equal(store.data.mood, 'happy')
-  assert.ok(broadcasts.some((b) => b.type === 'character:mood' && b.bubble && b.bubble.includes('搞定啦')))
+  await waitFor(() => store.data.mood === 'happy', 'turn/end 后 mood 应变为 happy')
+  await waitFor(
+    () => broadcasts.some((b) => b.type === 'character:mood' && b.bubble && b.bubble.includes('搞定啦')),
+    '完成时应广播庆祝气泡',
+  )
 
-  await new Promise((r) => setTimeout(r, 90))
-  assert.equal(store.data.mood, 'idle')
+  await waitFor(() => store.data.mood === 'idle', '庆祝结束后应回到 idle')
   watcher.dispose()
 })
 

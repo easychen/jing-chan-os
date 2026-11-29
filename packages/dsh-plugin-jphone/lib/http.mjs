@@ -282,6 +282,7 @@ export function createJPhoneHttpHandler({ store, orchestrator, wsHub = null, voi
           notifyOnTaskDone: cfg.notifyOnTaskDone !== false,
           notifyOnFocusDone: cfg.notifyOnFocusDone !== false,
           notifyOnDiaryPost: cfg.notifyOnDiaryPost === true,
+          notifyOnWaiting: cfg.notifyOnWaiting === true,
           appKeyCreateUrl: buildAppKeyCreateUrl({ origin, appName: '小鲸同学' }),
         })
         return
@@ -301,6 +302,7 @@ export function createJPhoneHttpHandler({ store, orchestrator, wsHub = null, voi
           notifyOnTaskDone: cfg.notifyOnTaskDone !== false,
           notifyOnFocusDone: cfg.notifyOnFocusDone !== false,
           notifyOnDiaryPost: cfg.notifyOnDiaryPost === true,
+          notifyOnWaiting: cfg.notifyOnWaiting === true,
         })
         return
       }

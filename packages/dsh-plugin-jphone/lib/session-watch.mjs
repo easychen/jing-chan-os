@@ -41,6 +41,11 @@ export function describeToolCall(name, rawArgs) {
   const file = shortFile(args)
   const cmd = shortCmd(args)
 
+  // 提问是"停下来等你"而不是"在干活"，文案要能区分出来。
+  // 用精确名而非 includes('ask')：后者会把 task 类工具也吞掉。
+  if (tool === 'ask_user_question' || tool === 'ask_user' || tool.endsWith('_ask_user_question')) {
+    return '有个问题想听你的答案～'
+  }
   if (tool.includes('read') || tool.includes('view') || tool.includes('cat')) {
     return file ? `翻翻 ${file} 看看嘛` : '在仔细读文件呢～'
   }
@@ -150,7 +155,14 @@ export function createSessionWatcher({ store, wsHub, workspaceMemory = null, cel
     }
 
     if (type === 'approval/asked') {
-      void applyMood('working', '需要你点头确认一下哦～', true, { sessionId, phase: 'waiting' })
+      // 桌宠表情仍然走 working（宿主 mood 只有四挡），但气泡要说清"在等你"。
+      // 桌面通知不在这里发：它由客户端按 pendingInteraction 的边沿统一发，
+      // 免得同一件事在 host 与 client 各推一遍。
+      const tool = event.data?.toolName ? String(event.data.toolName) : ''
+      void applyMood('working', tool ? `「${tool}」要你点头确认一下哦～` : '需要你点头确认一下哦～', true, {
+        sessionId,
+        phase: 'waiting',
+      })
       return
     }
 

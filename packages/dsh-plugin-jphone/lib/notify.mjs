@@ -86,6 +86,10 @@ export async function notifyIfEnabled(store, eventType, { title, desp = '', shor
   if (eventType === 'task_done' && cfg.notifyOnTaskDone === false) return { ok: false, skipped: true }
   if (eventType === 'focus_done' && cfg.notifyOnFocusDone === false) return { ok: false, skipped: true }
   if (eventType === 'diary_post' && cfg.notifyOnDiaryPost === false) return { ok: false, skipped: true }
+  // 等待提醒（审批 / 提问 / 计划审阅）默认关闭：它由客户端高频触发，用户明确打开才推送
+  if (eventType === 'waiting' && cfg.notifyOnWaiting !== true) {
+    return { ok: false, skipped: true, reason: 'waiting_notifications_off' }
+  }
   return sendServerChanNotification({
     sendKey: cfg.sendKey,
     title,

@@ -1395,8 +1395,13 @@ export class JPhoneStore {
         notifyOnTaskDone: true,
         notifyOnFocusDone: true,
         notifyOnDiaryPost: false,
+        notifyOnWaiting: false,
         updatedAt: 0,
       }
+    }
+    // 老数据没有这个字段：补默认值（等待提醒默认关，由用户显式打开）
+    if (this.data.notifications.notifyOnWaiting === undefined) {
+      this.data.notifications.notifyOnWaiting = false
     }
     return this.data.notifications
   }
@@ -1411,6 +1416,7 @@ export class JPhoneStore {
     if (typeof patch.notifyOnTaskDone === 'boolean') cur.notifyOnTaskDone = patch.notifyOnTaskDone
     if (typeof patch.notifyOnFocusDone === 'boolean') cur.notifyOnFocusDone = patch.notifyOnFocusDone
     if (typeof patch.notifyOnDiaryPost === 'boolean') cur.notifyOnDiaryPost = patch.notifyOnDiaryPost
+    if (typeof patch.notifyOnWaiting === 'boolean') cur.notifyOnWaiting = patch.notifyOnWaiting
     cur.updatedAt = Date.now()
     await this.save()
     this.emitChange('notifications', { enabled: cur.enabled, configured: !!cur.sendKey })
