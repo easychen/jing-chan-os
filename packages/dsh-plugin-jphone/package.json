@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-jphone",
-  "version": "0.1.5",
+  "version": "0.1.7",
   "description": "小鲸同学 (JingChan / JPhone) — DeepSeek Harness AI companion plugin featuring desktop pet, voice calls, focus studio, diary & Mini-App workshop",
   "type": "module",
   "main": "./lib/index.js",
@@ -37,7 +37,9 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "sync:wait-watch": "node scripts/sync-wait-watch.mjs"
+    "sync:wait-watch": "node scripts/sync-wait-watch.mjs",
+    "prepack": "node scripts/prepare-character-assets.mjs",
+    "postpack": "node scripts/clean-character-assets.mjs"
   },
   "icon": "./assets/icon.png",
   "license": "MIT",

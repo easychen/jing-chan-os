@@ -1851,6 +1851,7 @@ export const JING_FOCUS_MINIAPP_HTML = `<!doctype html>
   // Fallback local players ONLY if opened outside JPhone host
   const localNoises = new Map();
   let localLofi = null;
+  let localLofiUrl = '';
   let localQueue = getAlbumAvailableQueue('echoes');
   let localPlayMode = (() => {
     try {
@@ -1921,6 +1922,18 @@ export const JING_FOCUS_MINIAPP_HTML = `<!doctype html>
     return list[(base + delta + list.length) % list.length];
   }
 
+  // 稳定的 ended 处理器：只绑一次，不再每首歌生成一条捕获旧元素的闭包
+  function onLocalLofiEnded() {
+    if (!localLofi || !localState.playing) return;
+    if (getCurrentPlayMode() === 'single') {
+      try { localLofi.currentTime = 0; } catch {}
+      localLofi.play().catch(() => {});
+      return;
+    }
+    const next = pickLocalNextTrack(1, true);
+    if (next) playTrackObj(next);
+  }
+
   function playTrackObj(track, album) {
     const al = album || albumsList.find(a => a.id === (track.albumId || selectedAlbumId)) || albumsList[0];
     if (al) syncQueueForAlbum(al.id);
@@ -1928,20 +1941,20 @@ export const JING_FOCUS_MINIAPP_HTML = `<!doctype html>
     if (hostAudio) {
       hostAudio.playTrack(payload);
     } else {
-      if (localLofi) { localLofi.onended = null; localLofi.pause(); localLofi = null; }
-      localLofi = new Audio(payload.url);
+      // 复用同一个 <audio>，切歌只换 src，避免每首 new Audio() 后旧元素迟迟不释放（v0.1.7 内存修复）
+      if (!localLofi) {
+        localLofi = new Audio();
+        localLofi.volume = 0.58;
+        localLofi.addEventListener('ended', onLocalLofiEnded);
+      }
+      if (localLofiUrl !== payload.url) {
+        try { localLofi.pause(); } catch {}
+        localLofi.src = payload.url;
+        localLofiUrl = payload.url;
+        try { localLofi.load(); } catch {}
+      }
       localLofi.loop = (getCurrentPlayMode() === 'single');
-      localLofi.volume = 0.58;
-      localLofi.onended = () => {
-        if (!localState.playing) return;
-        if (getCurrentPlayMode() === 'single') {
-          localLofi.currentTime = 0;
-          localLofi.play().catch(() => {});
-          return;
-        }
-        const next = pickLocalNextTrack(1, true);
-        if (next) playTrackObj(next, al);
-      };
+      try { localLofi.currentTime = 0; } catch {}
       localLofi.play().catch(() => {});
       localState.track = payload;
       localState.coverUrl = payload.coverUrl;
@@ -2731,7 +2744,13 @@ export const JING_FOCUS_MINIAPP_HTML = `<!doctype html>
   });
 
   if (hostAudio && typeof hostAudio.subscribe === 'function') {
-    hostAudio.subscribe(() => renderAudioUi());
+    // 退订必须留住：否则每次进出「小鲸专注」都会往宿主 bgListeners 里多挂一个
+    // 捕获本页 DOM 的闭包，页面销毁后这一整份对象图都回收不了（v0.1.7 修复）。
+    const unsubAudio = hostAudio.subscribe(() => renderAudioUi());
+    if (typeof unsubAudio === 'function') {
+      window.addEventListener('beforeunload', () => { try { unsubAudio(); } catch {} });
+      window.addEventListener('pagehide', () => { try { unsubAudio(); } catch {} });
+    }
   }
 
   // ---- M3: Host-synced Persistent Pomodoro State Machine (survives exit!) ----

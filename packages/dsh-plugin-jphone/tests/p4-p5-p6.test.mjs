@@ -64,21 +64,33 @@ test('P4 dedicated DSH workspace, AGENTS.md, daily chat rotation & OpenClaw/Herm
     assert.equal(orch.jphoneWorkspaceId, 'ws-jphone-dedicated')
 
     // 2. Seed an old daily entry (> 7 days ago) + yesterday + today
+    // 日期一律相对「今天」推算：写死日期会让测试在 7 天后随 RECENT.md 的窗口滚动而失败。
+    const dayKey = (offsetDays) => {
+      const d = new Date()
+      d.setDate(d.getDate() + offsetDays)
+      const mm = String(d.getMonth() + 1).padStart(2, '0')
+      const dd = String(d.getDate()).padStart(2, '0')
+      return `${d.getFullYear()}-${mm}-${dd}`
+    }
+    const OLD_DAY = dayKey(-21)
+    const YESTERDAY = dayKey(-1)
+    const TODAY = dayKey(0)
+
     await orch.workspaceMemory.appendDailyEntry({
       role: 'user',
       text: '两周前的旧聊天记录，应该只进 INDEX.md 路径索引',
-      dateKey: '2026-11-01',
+      dateKey: OLD_DAY,
     })
-    await orch.sendChat('昨天的你好呀', { dateKey: '2026-11-22' })
-    await orch.sendChat('今天继续聊呀', { dateKey: '2026-11-23' })
-    await orch.sendChat('今天的第二句话', { dateKey: '2026-11-23' })
+    await orch.sendChat('昨天的你好呀', { dateKey: YESTERDAY })
+    await orch.sendChat('今天继续聊呀', { dateKey: TODAY })
+    await orch.sendChat('今天的第二句话', { dateKey: TODAY })
 
     // Verify daily session rotation: 2 distinct DSH sessions created in dedicated workspace!
     assert.equal(createdSessions.length, 2)
     assert.equal(createdSessions[0].workspaceId, 'ws-jphone-dedicated')
     assert.equal(createdSessions[1].workspaceId, 'ws-jphone-dedicated')
-    assert.equal(renamedSessions[0].title, '小鲸同学 · 2026-11-22')
-    assert.equal(renamedSessions[1].title, '小鲸同学 · 2026-11-23')
+    assert.equal(renamedSessions[0].title, `小鲸同学 · ${YESTERDAY}`)
+    assert.equal(renamedSessions[1].title, `小鲸同学 · ${TODAY}`)
 
     // Verify first message of new day includes AGENTS.md + MEMORY.md + RECENT.md bootstrap, second message does NOT repeat it!
     assert.ok(submittedPrompts[1].content[0].text.includes('AGENTS.md'))
@@ -89,10 +101,10 @@ test('P4 dedicated DSH workspace, AGENTS.md, daily chat rotation & OpenClaw/Herm
     const recentMd = await readFile(join(wsDir, 'memory', 'RECENT.md'), 'utf8')
     const indexMd = await readFile(join(wsDir, 'memory', 'INDEX.md'), 'utf8')
     assert.ok(agentsMd.includes('小鲸同学'))
-    assert.ok(recentMd.includes('2026-11-23'))
+    assert.ok(recentMd.includes(TODAY))
     assert.ok(recentMd.includes('今天继续聊呀'))
     assert.ok(!recentMd.includes('两周前的旧聊天记录'))
-    assert.ok(indexMd.includes('memory/daily/2026-11-01.md'))
+    assert.ok(indexMd.includes(`memory/daily/${OLD_DAY}.md`))
     assert.ok(!indexMd.includes('两周前的旧聊天记录')) // path-only archive!
 
     // 3. Verify HTTP endpoints for workspace files, AGENTS.md edit, 小鲸专注 Mini-App & LAV POC!

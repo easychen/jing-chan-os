@@ -1634,9 +1634,6 @@ window.__ModuleLoader__.load({
       const isBreathing = !dragging && !WALK_ACTIONS.has(activeAction) && activeAction !== 'happy' && activeAction !== 'music'
       const isVibing = !dragging && activeAction === 'music'
 
-        ? (moodText.length > 13 ? moodText.slice(0, 12) + '…' : moodText)
-        : (activeTasks > 0 ? `${activeTasks} 个后台任务` : '')
-
       return h(
         'div',
         {

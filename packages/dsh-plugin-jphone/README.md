@@ -59,6 +59,39 @@ dsh plugin add ./jing-chan-os/packages/dsh-plugin-jphone
 node scripts/sync-wait-watch.mjs
 ```
 
+## 更新日志
+
+### v0.1.7 — 修复 Lo-Fi 播放内存持续增长
+
+**现象**：连续播放 Lo-fi 专辑时，DSH 的 WKWebView 内存单调上涨，
+实测约 **11 MB/分钟**，且停止播放也不回落，只有重启 DSH 才会清零。
+连续听半小时约多占 330 MB。
+
+**原因**：`app/web/index.html` 的 `playBgTrack()` 每切一首歌就 `new Audio()`，
+旧元素只做 `pause()` + `src=''` 后直接丢引用。WebKit 不会及时归还
+`HTMLAudioElement` 的解码缓冲与 pipeline；叠加 `onended` 递归闭包持续持有
+旧对象图，于是只增不减。白噪音路径 `setBgNoise()` 一直是复用元素的，
+所以只有专辑播放会漏。
+
+**修复**：
+
+- 全程只保留**一个** `<audio>`，切歌改成换 `src` + `load()`，不再重建元素；
+- `ended` 事件只在创建时绑一次（`onBgTrackEnded`），切断闭包链；
+- 停止播放改为 `releaseAudioEl()`（`pause()` + 去掉 `src` + `load()`），
+  逼内核尽快丢弃已解码缓冲；
+- `lib/focus-miniapp.mjs` 的本地回退播放器同样改为复用；
+- 顺带修掉 `hostAudio.subscribe()` 只订阅不退订的问题——此前每次进出
+  「小鲸专注」都会往宿主多挂一个捕获本页 DOM 的闭包，页面销毁后无法回收。
+
+**验证**：`tests/focus-audio-reuse.test.mjs` 用桩化环境跑同一组切歌，
+断言全程只构造 1 个 `<audio>`（改造前为 8 个）。实测切歌后内存冲高随即回落
+并稳定横盘，不再单调上涨。可用 `window.__jphoneMedia._debug().trackElements`
+线上自查，正常应恒为 1。
+
+> 注意：修复改在 **`app/web/index.html`**（Flutter 的 web 入口，git 跟踪的源头），
+> 不是 `packages/jphone-plugin/web-dist/`——后者是 `scripts/build-web.sh`
+> 的构建产物且被 gitignore，直接改会在下次构建时被覆盖。
+
 ## 开发与测试
 
 ```bash

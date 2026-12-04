@@ -587,7 +587,9 @@
         } catch (_) {}
         return 'order';
       })();
-      let bgTrackEl = null;
+      let bgTrackEl = null;        // 复用同一个 <audio>：切歌只换 src，不再每首 new
+      let bgTrackUrl = '';         // 当前元素装载的地址，用来判断是否需要换源
+      let bgTrackCreated = 0;      // 诊断用：bgTrackEl 总共构造了几次（正常恒为 1）
       let bgTrackMeta = null;
       const bgNoises = new Map(); // id -> { el, name, url, volume, active }
       let bgPlaying = false;
@@ -706,33 +708,63 @@
         return list[nextIdx];
       }
 
+      // ---- 复用式音轨播放器（v0.1.7 内存修复）----
+      // 旧实现每切一首歌就 `new Audio()`，旧的只 `pause()` + `src=''` 后丢引用，
+      // WebKit 不会及时归还解码缓冲，导致播放期间内存单调上涨（实测约 11MB/分钟，
+      // 峰值 footprint 只有重启 DSH 才回落）。现在全程只保留一个 <audio>：
+      // 切歌改成换 src + load()，ended 只绑一次，不再层层捕获旧元素的闭包。
+      function ensureBgTrackEl() {
+        if (bgTrackEl) return bgTrackEl;
+        const a = new Audio();
+        a.preload = 'auto';
+        a.volume = 0.56;
+        a.addEventListener('ended', onBgTrackEnded);
+        bgTrackEl = a;
+        bgTrackCreated += 1;
+        return a;
+      }
+
+      function releaseAudioEl(el) {
+        if (!el) return;
+        try {
+          el.pause();
+          el.removeAttribute('src');
+          el.load(); // 显式重载空源，让内核尽快丢弃已解码缓冲
+        } catch (_) {}
+      }
+
+      function loadBgTrackUrl(url) {
+        const a = ensureBgTrackEl();
+        if (bgTrackUrl !== url) {
+          try { a.pause(); } catch (_) {}
+          a.src = url;
+          bgTrackUrl = url;
+          try { a.load(); } catch (_) {} // 换源后显式 load()，丢弃上一首的缓冲
+        }
+        return a;
+      }
+
+      function onBgTrackEnded() {
+        const a = bgTrackEl;
+        if (!a || !bgPlaying) return;
+        if (bgPlayMode === 'single') {
+          try { a.currentTime = 0; } catch (_) {}
+          safePlayAudio(a, 'single-loop');
+          return;
+        }
+        const next = pickAdjacentTrack(1, true);
+        if (next) playBgTrack(next);
+      }
+
       function playBgTrack(meta) {
         const clean = normalizeTrackMeta(meta);
         if (!clean) return;
-        if (bgTrackEl) {
-          bgTrackEl.onended = null;
-          bgTrackEl.pause();
-          bgTrackEl.src = '';
-          bgTrackEl = null;
-        }
-        const a = new Audio(clean.url);
-        a.preload = 'auto';
+        const a = loadBgTrackUrl(clean.url);
         a.loop = (bgPlayMode === 'single');
-        a.volume = 0.56;
-        a.onended = () => {
-          if (bgTrackEl !== a || !bgPlaying) return;
-          if (bgPlayMode === 'single') {
-            a.currentTime = 0;
-            safePlayAudio(a, 'single-loop');
-            return;
-          }
-          const next = pickAdjacentTrack(1, true);
-          if (next) playBgTrack(next);
-        };
-        safePlayAudio(a, clean.title || clean.url);
-        bgTrackEl = a;
+        try { a.currentTime = 0; } catch (_) {}
         bgTrackMeta = clean;
         bgPlaying = true;
+        safePlayAudio(a, clean.title || clean.url);
         // Also resume any active noises
         bgNoises.forEach((n) => { if (n.active) safePlayAudio(n.el, n.name || n.url); });
         emitMedia();
@@ -849,9 +881,10 @@
       function stopBgAll() {
         bgPlaying = false;
         bgSceneName = '';
-        if (bgTrackEl) { bgTrackEl.pause(); bgTrackEl.src = ''; bgTrackEl = null; }
+        releaseAudioEl(bgTrackEl); // 保留元素本身复用，只卸载音源
+        bgTrackUrl = '';
         bgTrackMeta = null;
-        bgNoises.forEach((n) => { n.active = false; n.el.pause(); });
+        bgNoises.forEach((n) => { n.active = false; releaseAudioEl(n.el); });
         bgNoises.clear();
         emitMedia();
       }
@@ -895,6 +928,7 @@
           bgPlaying,
           bgPlayMode,
           queueLength: bgQueue.length,
+          trackElements: bgTrackCreated, // 切歌全程应恒为 1，>1 说明又在重复 new Audio
           trackUrl: bgTrackMeta ? bgTrackMeta.url : null,
           trackPaused: bgTrackEl ? bgTrackEl.paused : null,
           trackReadyState: bgTrackEl ? bgTrackEl.readyState : null,
