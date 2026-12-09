@@ -194,7 +194,7 @@ function verifyAppCapabilityToken(store, token) {
   }
 }
 
-export function createJPhoneHttpHandler({ store, orchestrator, wsHub = null, voiceConfig = {}, webDistDir, characterAssetsDir, bridgePort = 3189, tunnelManager = null, rebindBridge = null, requireToken = false, notifyFetchImpl, workshopOptions = {} }) {
+export function createJPhoneHttpHandler({ store, orchestrator, wsHub = null, voiceConfig = {}, webDistDir, characterAssetsDir, bridgePort = 3189, tunnelManager = null, rebindBridge = null, requireToken = false, notifyFetchImpl, workshopOptions = {}, dsh = null, dshPending = null }) {
   return async function handleJPhoneRequest(req, res) {
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     const pathname = url.pathname
@@ -361,6 +361,191 @@ export function createJPhoneHttpHandler({ store, orchestrator, wsHub = null, voi
         replyJson(200, { ...store.getState(), pairing: store.getPairingInfo(bridgePort) })
         return
       }
+      // DSH workspace/session browser (P0) — host-side reads, no cwd gate.
+      if (pathname.startsWith('/jphone/api/dsh/')) {
+        if (!dsh || !dsh.available) {
+          replyJson(503, { ok: false, error: 'dsh_unavailable', diag: dsh?.diagnostics?.() ?? null })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/workspaces' && req.method === 'GET') {
+          replyJson(200, { ok: true, workspaces: await dsh.listWorkspaces() })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/sessions' && req.method === 'GET') {
+          const workspaceId = String(url.searchParams.get('workspaceId') || '').trim()
+          if (!workspaceId) {
+            replyJson(400, { ok: false, error: 'workspaceId_required' })
+            return
+          }
+          try {
+            const result = await dsh.listSessions({ workspaceId })
+            replyJson(200, { ok: true, ...result })
+          } catch (err) {
+            if (/not found/i.test(String(err?.message || ''))) {
+              replyJson(404, { ok: false, error: 'workspace_not_found' })
+              return
+            }
+            throw err
+          }
+          return
+        }
+        if (pathname === '/jphone/api/dsh/session' && req.method === 'GET') {
+          const sessionId = String(url.searchParams.get('sessionId') || '').trim()
+          if (!sessionId) {
+            replyJson(400, { ok: false, error: 'sessionId_required' })
+            return
+          }
+          const limit = Number(url.searchParams.get('limit') || 80)
+          const beforeSeq = Number(url.searchParams.get('beforeSeq') || 0)
+          try {
+            const result = await dsh.readSession({ sessionId, limit, beforeSeq: beforeSeq > 0 ? beforeSeq : null })
+            replyJson(200, { ok: true, session: result })
+          } catch (err) {
+            if (/not found/i.test(String(err?.message || ''))) {
+              replyJson(404, { ok: false, error: 'session_not_found' })
+              return
+            }
+            throw err
+          }
+          return
+        }
+        if (pathname === '/jphone/api/dsh/presets' && req.method === 'GET') {
+          replyJson(200, { ok: true, presets: await dsh.listPermissionPresets() })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/settings' && req.method === 'GET') {
+          replyJson(200, { ok: true, settings: store.getDshSettings() })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/settings' && req.method === 'POST') {
+          const body = await readJsonBody(req)
+          replyJson(200, { ok: true, settings: await store.updateDshSettings(body || {}) })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/session/prompt' && req.method === 'POST') {
+          const body = await readJsonBody(req)
+          const sessionId = String(body.sessionId || '').trim()
+          const text = String(body.text || '').trim()
+          if (!sessionId || !text) {
+            replyJson(400, { ok: false, error: 'sessionId_and_text_required' })
+            return
+          }
+          const result = await dsh.promptSession({ sessionId, text, mode: body.mode === 'steer' ? 'steer' : 'queue' })
+          replyJson(200, { ok: true, result: { ...result, sessionId, text } })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/session/cancel' && req.method === 'POST') {
+          const body = await readJsonBody(req)
+          const sessionId = String(body.sessionId || '').trim()
+          if (!sessionId) {
+            replyJson(400, { ok: false, error: 'sessionId_required' })
+            return
+          }
+          replyJson(200, { ok: true, result: await dsh.cancelSession(sessionId) })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/dispatch' && req.method === 'POST') {
+          const body = await readJsonBody(req)
+          if (!orchestrator?.dshWorkers) {
+            replyJson(503, { ok: false, error: 'dsh_worker_unavailable' })
+            return
+          }
+          const worker = await orchestrator.dshWorkers.dispatch({
+            workspaceId: body.workspaceId ? String(body.workspaceId) : '',
+            sessionId: body.sessionId ? String(body.sessionId) : '',
+            title: body.title ? String(body.title) : '',
+            prompt: body.prompt ? String(body.prompt) : '',
+            permission: body.permission ? String(body.permission) : '',
+          })
+          replyJson(200, { ok: true, worker })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/session/create' && req.method === 'POST') {
+          const body = await readJsonBody(req)
+          const workspaceId = String(body.workspaceId || '').trim()
+          if (!workspaceId) {
+            replyJson(400, { ok: false, error: 'workspaceId_required' })
+            return
+          }
+          const result = await dsh.createSession({
+            workspaceId,
+            title: body.title ? String(body.title) : '',
+            permission: body.permission ? String(body.permission) : '',
+            prompt: body.prompt ? String(body.prompt) : '',
+            agentPreset: body.agentPreset ? String(body.agentPreset) : '',
+          })
+          replyJson(200, { ok: true, result })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/workers' && req.method === 'GET') {
+          replyJson(200, { ok: true, workers: store.listDshWorkers() })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/unfollow' && req.method === 'POST') {
+          const body = await readJsonBody(req)
+          const sessionId = String(body.sessionId || '').trim()
+          if (!sessionId) {
+            replyJson(400, { ok: false, error: 'sessionId_required' })
+            return
+          }
+          const removed = await store.removeDshWorker(sessionId)
+          try { wsHub?.broadcast?.({ type: 'dsh:worker', worker: { sessionId, removed: true } }) } catch {}
+          replyJson(200, { ok: true, removed })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/adopt' && req.method === 'POST') {
+          const body = await readJsonBody(req)
+          const sessionId = String(body.sessionId || '').trim()
+          if (!sessionId) {
+            replyJson(400, { ok: false, error: 'sessionId_required' })
+            return
+          }
+          let meta = null
+          try { meta = await dsh.readSession({ sessionId, limit: 1 }) } catch {}
+          const worker = await store.upsertDshWorker({
+            sessionId,
+            workspaceId: body.workspaceId ? String(body.workspaceId) : (meta?.workspaceId ?? null),
+            workspaceTitle: body.workspaceTitle ? String(body.workspaceTitle) : '',
+            title: body.title ? String(body.title) : (meta?.title ?? '工作会话'),
+            source: 'adopt',
+            mode: body.mode === 'manual' ? 'manual' : 'managed',
+            status: meta?.live ? 'running' : 'idle',
+          })
+          try { wsHub?.broadcast?.({ type: 'dsh:worker', worker }) } catch {}
+          replyJson(200, { ok: true, worker })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/audit' && req.method === 'GET') {
+          replyJson(200, { ok: true, audit: store.listDshAudit(Number(url.searchParams.get('limit') || 50)) })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/reset-pairing' && req.method === 'POST') {
+          const token = await store.regeneratePairingToken()
+          try { wsHub?.closeAll?.() } catch {}
+          try { wsHub?.broadcast?.({ type: 'pairing:reset' }) } catch {}
+          replyJson(200, {
+            ok: true,
+            pairing: {
+              pairingToken: token,
+              bridgePort,
+            },
+          })
+          return
+        }
+        if (pathname === '/jphone/api/dsh/pending' && req.method === 'GET' && dshPending) {
+          replyJson(200, { ok: true, ...dshPending.list() })
+          return
+        }
+        if (pathname.startsWith('/jphone/api/dsh/pending/') && pathname.endsWith('/answer') && req.method === 'POST' && dshPending) {
+          const requestId = decodeURIComponent(pathname.slice('/jphone/api/dsh/pending/'.length, -'/answer'.length))
+          const body = await readJsonBody(req)
+          const result = await dshPending.answer(requestId, body || {})
+          replyJson(result.ok ? 200 : 409, result)
+          return
+        }
+        replyJson(404, { ok: false, error: 'dsh_route_not_found' })
+        return
+      }
       if (pathname === '/jphone/api/chat/messages' && req.method === 'GET') {
         const dateKey = String(url.searchParams.get('date') || '').trim() || formatLocalDateKey()
         const messages = await orchestrator.listMessages({ dateKey })
@@ -370,7 +555,7 @@ export function createJPhoneHttpHandler({ store, orchestrator, wsHub = null, voi
       }
       if (pathname === '/jphone/api/chat/send' && req.method === 'POST') {
         const body = await readJsonBody(req)
-        const result = await orchestrator.sendChat(body.text, { background: body.background === true, attachments: body.attachments })
+        const result = await orchestrator.sendChat(body.text, { background: body.background === true, attachments: body.attachments, refs: body.refs })
         replyJson(200, result)
         return
       }

@@ -90,6 +90,9 @@ export async function notifyIfEnabled(store, eventType, { title, desp = '', shor
   if (eventType === 'waiting' && cfg.notifyOnWaiting !== true) {
     return { ok: false, skipped: true, reason: 'waiting_notifications_off' }
   }
+  if (eventType === 'pending' && cfg.notifyOnPending === false) {
+    return { ok: false, skipped: true, reason: 'pending_notifications_off' }
+  }
   return sendServerChanNotification({
     sendKey: cfg.sendKey,
     title,

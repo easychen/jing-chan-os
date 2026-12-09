@@ -617,6 +617,7 @@ export class JPhoneStore {
       ],
       miniAppKv: {},
       wallpaper: defaultWallpaper(),
+      dsh: JPhoneStore.defaultDshData(),
     savedWallpapers: [],
     workshopCatalog: [
         {
@@ -655,6 +656,32 @@ export class JPhoneStore {
     }
   }
 
+  static defaultDshData() {
+    return {
+      settings: {
+        defaultPermission: 'auto',
+        approvalsOnPhone: true,
+        pendingReminderMinutes: 5,
+        pendingReminderRepeatMinutes: 30,
+        pendingReminderMax: 3,
+        autoReport: true,
+      },
+      workers: [],
+      audit: [],
+    }
+  }
+
+  static normalizeDshData(raw) {
+    const fallback = JPhoneStore.defaultDshData()
+    const source = raw && typeof raw === 'object' ? raw : {}
+    const settings = source.settings && typeof source.settings === 'object' ? source.settings : {}
+    return {
+      settings: { ...fallback.settings, ...settings },
+      workers: Array.isArray(source.workers) ? source.workers.filter(w => w && w.sessionId) : [],
+      audit: Array.isArray(source.audit) ? source.audit : [],
+    }
+  }
+
   static _safeSeg(id) {
     return String(id || '').replace(/[^a-zA-Z0-9._-]/g, '_') || 'default'
   }
@@ -668,6 +695,7 @@ export class JPhoneStore {
       const raw = await readFile(filePath, 'utf8')
       const parsed = JSON.parse(raw)
       const merged = { ...JPhoneStore.defaultData(), ...parsed }
+      merged.dsh = JPhoneStore.normalizeDshData(merged.dsh)
       let needsMigrationSave = false
 
       // Hydrate split Mini-App HTML files from miniapps/<id>/index.html (or mark legacy inline html for migration)
@@ -930,6 +958,97 @@ export class JPhoneStore {
 
   listTasks() {
     return this.data.tasks
+  }
+
+  ensureDsh() {
+    this.data.dsh = JPhoneStore.normalizeDshData(this.data.dsh)
+    return this.data.dsh
+  }
+
+  getDshSettings() {
+    return this.ensureDsh().settings
+  }
+
+  async updateDshSettings(patch = {}) {
+    const cur = this.getDshSettings()
+    const allowedStrings = ['defaultPermission']
+    const allowedBools = ['approvalsOnPhone', 'autoReport']
+    const allowedNumbers = ['pendingReminderMinutes', 'pendingReminderRepeatMinutes', 'pendingReminderMax']
+    for (const key of allowedStrings) {
+      if (typeof patch[key] === 'string' && patch[key].trim()) cur[key] = patch[key].trim()
+    }
+    for (const key of allowedBools) {
+      if (typeof patch[key] === 'boolean') cur[key] = patch[key]
+    }
+    for (const key of allowedNumbers) {
+      const value = Number(patch[key])
+      if (Number.isFinite(value) && value > 0) cur[key] = Math.floor(value)
+    }
+    await this.save()
+    this.emitChange('dsh:settings', cur)
+    return cur
+  }
+
+  listDshWorkers() {
+    return this.ensureDsh().workers
+  }
+
+  getDshWorker(sessionId) {
+    const id = String(sessionId || '')
+    if (!id) return null
+    return this.ensureDsh().workers.find(w => w.sessionId === id) ?? null
+  }
+
+  isDshSessionBound(sessionId) {
+    return Boolean(this.getDshWorker(sessionId))
+  }
+
+  async upsertDshWorker(worker = {}) {
+    const sessionId = String(worker.sessionId || '')
+    if (!sessionId) return null
+    const dsh = this.ensureDsh()
+    const idx = dsh.workers.findIndex(w => w.sessionId === sessionId)
+    if (idx >= 0) {
+      dsh.workers[idx] = { ...dsh.workers[idx], ...worker, sessionId, updatedAt: Date.now() }
+    } else {
+      dsh.workers.unshift({ ...worker, sessionId, createdAt: Date.now(), updatedAt: Date.now() })
+    }
+    dsh.workers = dsh.workers.slice(0, 50)
+    await this.save()
+    const saved = this.getDshWorker(sessionId)
+    this.emitChange('dsh:worker', saved)
+    return saved
+  }
+
+  async removeDshWorker(sessionId) {
+    const dsh = this.ensureDsh()
+    const before = dsh.workers.length
+    dsh.workers = dsh.workers.filter(w => w.sessionId !== String(sessionId || ''))
+    if (dsh.workers.length === before) return false
+    await this.save()
+    this.emitChange('dsh:worker', { sessionId: String(sessionId || ''), removed: true })
+    return true
+  }
+
+  async appendDshAudit(entry = {}) {
+    const dsh = this.ensureDsh()
+    dsh.audit.unshift({ ...entry, id: entry.id || `audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, createdAt: entry.createdAt || Date.now() })
+    dsh.audit = dsh.audit.slice(0, 200)
+    await this.save()
+    this.emitChange('dsh:audit', dsh.audit[0])
+    return dsh.audit[0]
+  }
+
+  listDshAudit(limit = 50) {
+    const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 50
+    return this.ensureDsh().audit.slice(0, max)
+  }
+
+  async regeneratePairingToken() {
+    this.data.pairingToken = randomBytes(16).toString('hex')
+    await this.save()
+    this.emitChange('pairing', { pairingToken: this.data.pairingToken })
+    return this.data.pairingToken
   }
 
   listMiniApps() {
@@ -1396,12 +1515,16 @@ export class JPhoneStore {
         notifyOnFocusDone: true,
         notifyOnDiaryPost: false,
         notifyOnWaiting: false,
+        notifyOnPending: true,
         updatedAt: 0,
       }
     }
     // 老数据没有这个字段：补默认值（等待提醒默认关，由用户显式打开）
     if (this.data.notifications.notifyOnWaiting === undefined) {
       this.data.notifications.notifyOnWaiting = false
+    }
+    if (this.data.notifications.notifyOnPending === undefined) {
+      this.data.notifications.notifyOnPending = true
     }
     return this.data.notifications
   }
@@ -1417,6 +1540,7 @@ export class JPhoneStore {
     if (typeof patch.notifyOnFocusDone === 'boolean') cur.notifyOnFocusDone = patch.notifyOnFocusDone
     if (typeof patch.notifyOnDiaryPost === 'boolean') cur.notifyOnDiaryPost = patch.notifyOnDiaryPost
     if (typeof patch.notifyOnWaiting === 'boolean') cur.notifyOnWaiting = patch.notifyOnWaiting
+    if (typeof patch.notifyOnPending === 'boolean') cur.notifyOnPending = patch.notifyOnPending
     cur.updatedAt = Date.now()
     await this.save()
     this.emitChange('notifications', { enabled: cur.enabled, configured: !!cur.sendKey })

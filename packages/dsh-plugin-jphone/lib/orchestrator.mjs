@@ -1,6 +1,8 @@
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { WorkspaceMemoryManager, formatLocalDateKey } from './workspace-memory.mjs'
+import { DshAccess } from './dsh-access.mjs'
+import { DshWorkerService } from './dsh-worker.mjs'
 
 export const JPHONE_WORKSPACE_TITLE = '鲸Phone · 小鲸同学'
 
@@ -33,7 +35,7 @@ function makeRequestId(prefix = 'jphone') {
 }
 
 export class JPhoneOrchestrator {
-  constructor({ store, workspaceDir, skillsDir, sessionController, agents, sessions, workspaceRegistry, onBroadcast }) {
+  constructor({ store, workspaceDir, skillsDir, sessionController, agents, sessions, workspaceRegistry, sessionQuery, permissionPresets, onBroadcast }) {
     this.store = store
     this.workspaceDir = workspaceDir
     this.skillsDir = skillsDir
@@ -43,7 +45,21 @@ export class JPhoneOrchestrator {
     this.workspaceRegistry = workspaceRegistry ?? null
     this.onBroadcast = onBroadcast ?? (() => {})
     this.workspaceMemory = new WorkspaceMemoryManager(workspaceDir)
+    this.dshAccess = new DshAccess({
+      workspaceRegistry: this.workspaceRegistry,
+      sessionController: this.sessionController,
+      sessions: this.sessions,
+      sessionQuery: sessionQuery ?? null,
+      permissionPresets: permissionPresets ?? null,
+      agents: this.agents,
+    })
     this.jphoneWorkspaceId = store?.data?.workspaceId || null
+    this.dshWorkers = new DshWorkerService({
+      store,
+      dsh: this.dshAccess,
+      getMainSessionId: () => this.store.getDailyMainSession(formatLocalDateKey()) || this.store.data.mainSessionId || null,
+      onBroadcast,
+    })
     this._bootstrappedSessions = new Set()
   }
 
@@ -264,6 +280,12 @@ export class JPhoneOrchestrator {
     return { sessionId, dateKey, isFreshDay: true, agent: null }
   }
 
+  async _sessionEvents(sessionId) {
+    if (this.dshAccess) return this.dshAccess.readEvents(sessionId)
+    const session = this.sessions?.get?.(sessionId)
+    return session?.events ?? session?.getEvents?.() ?? []
+  }
+
   async listMessages(opts = {}) {
     const dateKey = opts?.dateKey || formatLocalDateKey()
     const todayMainId =
@@ -271,19 +293,28 @@ export class JPhoneOrchestrator {
       (!this.store.data.mainSessionDate ? this.store.data.mainSessionId : null)
     const todayFallback = this.store.getFallbackMessages(dateKey)
 
-    if (todayMainId && this.sessions?.get) {
+    if (todayMainId) {
       try {
-        const session = this.sessions.get(todayMainId)
-        const events = session?.events ?? session?.getEvents?.()
+        const events = await this._sessionEvents(todayMainId)
         if (Array.isArray(events) && events.length > 0) {
           const projected = []
           for (const ev of events) {
             if (ev.type === 'user/message') {
               const text = extractTextFromContent(ev.data?.content)
               if (text && !text.startsWith('<system-reminder>') && !text.startsWith('Time sampled while preparing')) {
+                if (text.startsWith('[后台回报 · 不是用户消息]')) {
+                  const report = text
+                    .replace(/^\[后台回报 · 不是用户消息\]\n?/, '')
+                    .replace(/\n*请用 1-3 句向用户汇报[\s\S]*$/, '')
+                    .replace(/\n*\[引用结束\]\s*$/, '')
+                    .trim()
+                  if (report) projected.push({ id: ev.id ?? `ev-${ev.seq}`, role: 'system', kind: 'report', text: report, seq: ev.seq, dateKey, createdAt: ev.timestamp ?? Date.now() })
+                  continue
+                }
                 const cleaned = text
                   .replace(/^\[鲸Phone 独立工作区上下文\][\s\S]*?\[请直接自然回复用户下面的消息，不要复述本上下文\]\n?/, '')
                   .replace(/^（你是小鲸同学[^）]*）\n?/, '')
+                  .trim()
                 if (cleaned) projected.push({ id: ev.id ?? `ev-${ev.seq}`, role: 'user', text: cleaned, seq: ev.seq, dateKey, createdAt: ev.timestamp ?? Date.now() })
               }
             } else if (ev.type === 'assistant/message') {
@@ -319,7 +350,8 @@ export class JPhoneOrchestrator {
   async sendChat(text, opts = {}) {
     const rawAttachments = Array.isArray(opts.attachments) ? opts.attachments : []
     const cleanText = String(text ?? '').trim()
-    if (!cleanText && rawAttachments.length === 0) throw new Error('Empty message')
+    const refs = Array.isArray(opts.refs) ? opts.refs.filter(r => r && (r.kind === 'workspace' || r.kind === 'session') && r.id).slice(0, 3) : []
+    if (!cleanText && rawAttachments.length === 0 && refs.length === 0) throw new Error('Empty message')
     const dateKey = opts.dateKey || formatLocalDateKey()
 
     // Persist uploaded attachments into workspace/attachments/YYYY-MM-DD/
@@ -373,14 +405,22 @@ export class JPhoneOrchestrator {
       }
     }
 
-    const displayClean = cleanText || (savedAttachments.length > 0 ? `发送了 ${savedAttachments.length} 个附件` : '')
+    const displayClean = cleanText || (savedAttachments.length > 0
+      ? `发送了 ${savedAttachments.length} 个附件`
+      : `引用了 ${refs.length} 个工作区/会话`)
     const clean = promptAttachmentNotes.length > 0
       ? `${displayClean}\n\n${promptAttachmentNotes.join('\n\n')}`
       : displayClean
+    let refBlock = ''
+    if (refs.length > 0 && this.dshWorkers) {
+      try { refBlock = await this.dshWorkers.buildRefBlock(refs) } catch {}
+    }
+    const promptClean = refBlock ? `${refBlock}\n\n${clean}` : clean
 
     const userMsg = await this.store.appendFallbackMessage('user', displayClean, {
       dateKey,
       attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
+      refs: refs.length > 0 ? refs : undefined,
     })
     await this.workspaceMemory.appendDailyEntry({
       role: 'user',
@@ -392,7 +432,7 @@ export class JPhoneOrchestrator {
     })
 
     let dispatchedTask = null
-    const looksLikeHeavyTask = opts.background === true || /(?:帮我做|写一个|搓一个|内网穿透|配置隧道|跑测试|后台任务)/.test(clean)
+    const looksLikeHeavyTask = refs.length === 0 && (opts.background === true || /(?:帮我做|写一个|搓一个|内网穿透|配置隧道|跑测试|后台任务)/.test(clean))
     if (looksLikeHeavyTask) {
       dispatchedTask = await this.dispatchTask({
         title: clean.length > 22 ? `${clean.slice(0, 22)}…` : clean,
@@ -403,10 +443,10 @@ export class JPhoneOrchestrator {
     let routedToDsh = false
     const main = await this.ensureMainSession(dateKey)
     if (main?.sessionId && !dispatchedTask) {
-      let promptPayload = clean
+      let promptPayload = promptClean
       if (main.isFreshDay || !this._bootstrappedSessions.has(main.sessionId)) {
         const ctxBanner = await this.workspaceMemory.buildDailyBootstrapContext()
-        promptPayload = `${ctxBanner}\n\n${clean}`
+        promptPayload = `${ctxBanner}\n\n${promptClean}`
         this._bootstrappedSessions.add(main.sessionId)
       }
       routedToDsh = await this._submitPrompt(main.sessionId, promptPayload, 'queue', { images: visionImages })
@@ -494,6 +534,18 @@ export class JPhoneOrchestrator {
 
   listTasks() {
     return this.store.listTasks()
+  }
+
+  /**
+   * Keep the read/write DSH bridge in sync with a late-injected Cordis service.
+   * @param {string} name injected service name
+   * @param {unknown} value service instance
+   */
+  setDshService(name, value) {
+    if (!this.dshAccess) return
+    if (!(name in this.dshAccess)) return
+    this.dshAccess[name] = value
+    if (name === 'workspaceRegistry') this.dshAccess._invalidateWorkspaces()
   }
 
   async listSkills() {
